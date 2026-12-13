@@ -1,0 +1,281 @@
+name: Terraform (plan / apply / destroy)
+
+# Execução manual em Actions > "Terraform (plan / apply / destroy)" > Run workflow.
+#
+# Secrets do repositório:
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (e AWS_SESSION_TOKEN no AWS Academy)
+#   GH_MODULES_TOKEN  PAT com leitura dos repositórios de módulos da org
+#
+# O backend vem de environments/<env>/backend.hcl.example e as variáveis usam os
+# padrões de environments/<env>/variables.tf. Para outros valores, cadastre o
+# conteúdo de um terraform.tfvars no secret TFVARS_DEV / TFVARS_HML / TFVARS_PRD.
+#
+# Cada execução usa o GitHub Environment de mesmo nome (dev, hml, prd): em
+# Settings > Environments dá para exigir aprovação antes do apply/destroy.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente
+        type: choice
+        options: [dev, hml, prd]
+        default: dev
+      action:
+        description: Ação
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+      confirm:
+        description: 'Para destroy, digite "destroy-<ambiente>" (ex.: destroy-dev)'
+        type: string
+        required: false
+        default: ""
+      disable_protection:
+        description: "Destroy: desliga antes o deletion protection do RDS e do DynamoDB (necessário em prd)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.9.8"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  terraform:
+    name: ${{ inputs.action }} (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: environments/${{ inputs.environment }}
+    steps:
+      - name: Confirmar destroy
+        if: inputs.action == 'destroy' && inputs.confirm != format('destroy-{0}', inputs.environment)
+        working-directory: .
+        run: |
+          echo "::error::Para destruir, digite exatamente destroy-${{ inputs.environment }} no campo de confirmação."
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - name: Acesso aos módulos privados
+        run: git config --global url."https://x-access-token:${{ secrets.GH_MODULES_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Variáveis do ambiente
+        env:
+          TFVARS: ${{ inputs.environment == 'prd' && secrets.TFVARS_PRD || inputs.environment == 'hml' && secrets.TFVARS_HML || secrets.TFVARS_DEV }}
+        run: |
+          cp backend.hcl.example backend.hcl
+          if [ -n "$TFVARS" ]; then
+            printf '%s\n' "$TFVARS" > terraform.tfvars
+            echo "Usando o secret TFVARS_* do ambiente."
+          else
+            echo "Usando os padrões de variables.tf."
+          fi
+
+      - name: Conta AWS
+        run: aws sts get-caller-identity
+
+      - name: terraform init
+        run: terraform init -backend-config=backend.hcl
+
+      - name: terraform plan
+        if: inputs.action == 'plan'
+        run: terraform plan -no-color
+
+      # Os providers kubernetes/helm leem o endpoint do cluster; num ambiente
+      # novo, a rede e o EKS precisam existir antes do resto.
+      - name: terraform apply (rede e cluster)
+        if: inputs.action == 'apply'
+        run: terraform apply -auto-approve -target=module.vpc -target=module.eks
+
+      - name: terraform apply
+        if: inputs.action == 'apply'
+        run: terraform apply -auto-approve
+
+      - name: Diagnóstico do cluster (só se o apply falhar)
+        if: failure() && inputs.action == 'apply'
+        continue-on-error: true
+        run: |
+          aws eks update-kubeconfig --name "tech-challenge-eks-${{ inputs.environment }}" --region us-east-1
+          echo "::group::Nós"
+          kubectl get nodes -o wide
+          kubectl describe nodes | grep -E "^Name:|Allocatable:|  cpu|  memory|  pods|Non-terminated Pods" || true
+          echo "::endgroup::"
+          echo "::group::Pods que não estão Running"
+          kubectl get pods -A -o wide | grep -v -E "Running|Completed" || echo "todos Running/Completed"
+          echo "::endgroup::"
+          echo "::group::Pods por nó"
+          kubectl get pods -A -o wide --no-headers | awk '{print $8}' | sort | uniq -c
+          echo "::endgroup::"
+          echo "::group::Detalhe dos pods de monitoring"
+          kubectl -n monitoring describe pods | grep -E "^Name:|Status:|Reason:|Message:|Warning|Events:|  Type" || true
+          kubectl -n monitoring get pods
+          echo "::endgroup::"
+          echo "::group::Eventos recentes"
+          kubectl get events -A --sort-by=.lastTimestamp | tail -50
+          echo "::endgroup::"
+          echo "::group::Logs do Loki"
+          kubectl -n monitoring logs statefulset/loki --tail=60 || true
+          echo "::endgroup::"
+
+      - name: Saídas
+        if: inputs.action == 'apply'
+        run: terraform output
+
+      - name: Desligar deletion protection
+        if: inputs.action == 'destroy' && inputs.disable_protection
+        run: |
+          terraform apply -auto-approve -var rds_deletion_protection=false \
+            -target=module.rds -target=module.dynamodb
+
+      # Recursos que o Kubernetes cria na AWS por conta própria não estão no
+      # state: nós EC2 do Karpenter e Load Balancers de Services criados à mão.
+      # Sem esta limpeza, as subnets e a VPC não saem.
+      - name: Limpar recursos criados pelo Kubernetes
+        if: inputs.action == 'destroy'
+        run: |
+          cluster=$(terraform output -raw cluster_name 2>/dev/null || true)
+          if [ -z "$cluster" ] || ! aws eks describe-cluster --name "$cluster" >/dev/null 2>&1; then
+            echo "Cluster não encontrado; nada a limpar."; exit 0
+          fi
+          aws eks update-kubeconfig --name "$cluster" --region us-east-1
+          # ScaledObjects primeiro: o finalizer do KEDA trava o uninstall do helm.
+          kubectl delete scaledobjects.keda.sh --all -A --ignore-not-found --wait=true --timeout=2m || true
+          kubectl delete nodepools.karpenter.sh --all --ignore-not-found --wait=true --timeout=10m || true
+          kubectl delete nodeclaims.karpenter.sh --all --ignore-not-found --wait=true --timeout=10m || true
+          # Se algo ainda estiver preso por finalizer (o controller do Karpenter
+          # ou do KEDA pode já ter sido removido), tira o finalizer à força.
+          for res in scaledobjects.keda.sh nodeclaims.karpenter.sh nodepools.karpenter.sh ec2nodeclasses.karpenter.k8s.aws; do
+            kubectl get "$res" -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name 2>/dev/null |
+              while read -r ns name; do
+                [ -z "$name" ] && continue
+                if [ "$ns" = "<none>" ]; then
+                  kubectl patch "$res" "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' || true
+                else
+                  kubectl -n "$ns" patch "$res" "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' || true
+                fi
+              done
+          done
+          kubectl get svc -A -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' |
+            grep -v '^ingress-nginx ' |
+            while read -r ns name; do [ -n "$name" ] && kubectl -n "$ns" delete svc "$name" --wait=true; done || true
+
+      # Instâncias do Karpenter e ENIs soltas seguram as subnets
+      # (DependencyViolation). O destroy dos nós pode derrubar o controller antes
+      # de ele terminar as instâncias, e as ENIs do EKS saem com atraso.
+      - name: Limpar EC2 e ENIs órfãs do VPC
+        if: inputs.action == 'destroy'
+        run: |
+          vpc=$(aws ec2 describe-vpcs --region us-east-1 \
+            --filters "Name=tag:Name,Values=tech-challenge-${{ inputs.environment }}-vpc" \
+            --query 'Vpcs[0].VpcId' --output text 2>/dev/null || true)
+          [ "$vpc" = "None" ] && vpc=""
+          cluster=$(terraform output -raw cluster_name 2>/dev/null || true)
+          if [ -z "$vpc" ] || ! aws ec2 describe-vpcs --vpc-ids "$vpc" >/dev/null 2>&1; then
+            echo "VPC não encontrado; nada a limpar."; exit 0
+          fi
+          ids=$(aws ec2 describe-instances \
+            --filters "Name=vpc-id,Values=$vpc" "Name=tag-key,Values=karpenter.sh/nodepool" \
+                      "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          if [ -n "$ids" ]; then
+            echo "Encerrando instâncias do Karpenter: $ids"
+            aws ec2 terminate-instances --instance-ids $ids >/dev/null
+            aws ec2 wait instance-terminated --instance-ids $ids || true
+          fi
+          if [ -n "$cluster" ]; then
+            for lt in $(aws ec2 describe-launch-templates \
+              --filters "Name=tag:karpenter.k8s.aws/cluster,Values=$cluster" \
+              --query 'LaunchTemplates[].LaunchTemplateId' --output text); do
+              aws ec2 delete-launch-template --launch-template-id "$lt" >/dev/null || true
+            done
+          fi
+          # ENIs 'available' no VPC (as do EKS somem sozinhas, com atraso).
+          for i in 1 2 3 4 5 6; do
+            enis=$(aws ec2 describe-network-interfaces \
+              --filters "Name=vpc-id,Values=$vpc" "Name=status,Values=available" \
+              --query 'NetworkInterfaces[].NetworkInterfaceId' --output text)
+            [ -z "$enis" ] && break
+            for eni in $enis; do
+              echo "Apagando ENI $eni"
+              aws ec2 delete-network-interface --network-interface-id "$eni" || true
+            done
+            sleep 20
+          done
+
+      # O destroy segue o grafo de dependências: registros DNS, Nginx Ingress
+      # (que apaga o NLB), certificado, add-ons, bancos, cluster e, por último,
+      # a VPC. O bucket de state (terraform-eks-bootstrap) não é tocado.
+      - name: terraform destroy
+        if: inputs.action == 'destroy'
+        run: |
+          extra=""
+          if [ "${{ inputs.disable_protection }}" = "true" ]; then extra="-var rds_deletion_protection=false"; fi
+          # Objetos do Karpenter dentro do cluster saem junto com o cluster.
+          # Tirá-los do state evita esperar o finalizer, que depende de um
+          # controller que o destroy dos nós já derrubou.
+          for r in $(terraform state list 2>/dev/null | grep -E '^kubernetes_manifest\.' || true); do
+            terraform state rm "$r" || true
+          done
+          # Sem o cluster, o Terraform não consegue avaliar a configuração inteira
+          # (provider kubernetes sem endpoint e for_each com o security group do
+          # cluster desconhecido). Então destrói só o que ainda está no state.
+          if ! aws eks describe-cluster --name "tech-challenge-eks-${{ inputs.environment }}" --region us-east-1 >/dev/null 2>&1; then
+            echo "Cluster EKS não existe mais; destruindo só o que resta no state."
+            targets=()
+            while IFS= read -r addr; do
+              [ -n "$addr" ] && targets+=("-target=$addr")
+            done < <(terraform state list | grep -v -E '(^|\.)data\.')
+            if [ "${#targets[@]}" -eq 0 ]; then echo "State vazio; nada a destruir."; exit 0; fi
+            terraform destroy -auto-approve $extra "${targets[@]}"
+            exit 0
+          fi
+          terraform destroy -auto-approve $extra
+
+      # Se o destroy falhar, mostra o que ainda prende o VPC.
+      - name: Diagnóstico do destroy (só se falhar)
+        if: failure() && inputs.action == 'destroy'
+        continue-on-error: true
+        run: |
+          vpc=$(aws ec2 describe-vpcs --region us-east-1 \
+            --filters "Name=tag:Name,Values=tech-challenge-${{ inputs.environment }}-vpc" \
+            --query 'Vpcs[0].VpcId' --output text 2>/dev/null || true)
+          [ "$vpc" = "None" ] && vpc=""
+          [ -z "$vpc" ] && exit 0
+          echo "::group::ENIs no VPC"
+          aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpc" \
+            --query 'NetworkInterfaces[].[NetworkInterfaceId,SubnetId,Status,Description,Attachment.InstanceId]' --output table
+          echo "::endgroup::"
+          echo "::group::Instâncias no VPC"
+          aws ec2 describe-instances --filters "Name=vpc-id,Values=$vpc" \
+            --query 'Reservations[].Instances[].[InstanceId,InstanceLifecycle,State.Name,SubnetId]' --output table
+          echo "::endgroup::"
+          echo "::group::NAT, endpoints e Load Balancers"
+          aws ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=available,pending" \
+            --query 'NatGateways[].[NatGatewayId,State]' --output table
+          aws ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$vpc" \
+            --query 'VpcEndpoints[].[VpcEndpointId,State]' --output table
+          aws elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$vpc'].[LoadBalancerName,State.Code]" --output table
+          echo "::endgroup::"

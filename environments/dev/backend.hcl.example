@@ -1,0 +1,5 @@
+bucket         = "k8-tech-challenge-stack-tfstate-dev"
+key            = "eks/terraform.tfstate"
+region         = "us-east-1"
+dynamodb_table = "terraform-locks-dev"
+encrypt        = true
